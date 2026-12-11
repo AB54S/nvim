@@ -95,7 +95,12 @@ require("lazy").setup({
       indent      = { enabled = true },
       input       = { enabled = true },
       notifier    = { enabled = true, timeout = 3000 },
-      picker      = { enabled = true },
+      picker      = {
+        enabled = true,
+        sources = {
+          explorer = { hidden = true, ignored = true, exclude = { ".git" } },
+        },
+      },
       quickfile   = { enabled = true },
       scope       = { enabled = true },
       scroll      = { enabled = true },
@@ -545,6 +550,7 @@ require("lazy").setup({
   -- --------------------------------------------------------------------------
   {
     "nvim-treesitter/nvim-treesitter",
+    branch = "master", -- main branch requires nvim 0.12+
     build = ":TSUpdate",
     event = { "BufReadPost", "BufNewFile" },
     opts = {
@@ -554,7 +560,7 @@ require("lazy").setup({
         "bash", "c", "diff", "html", "javascript", "json",
         "lua", "luadoc", "markdown", "markdown_inline",
         "python", "query", "regex", "toml", "tsx",
-        "typescript", "vim", "vimdoc", "yaml", "go",
+        "typescript", "vim", "vimdoc", "yaml", "go", "mermaid",
       },
     },
     config = function(_, opts)
@@ -577,6 +583,70 @@ require("lazy").setup({
     dependencies = { "nvim-treesitter/nvim-treesitter", "echasnovski/mini.icons" },
     ft = { "markdown", "codecompanion" },
     opts = { completions = { lsp = { enabled = true } } },
+  },
+
+  -- --------------------------------------------------------------------------
+  -- MERMAID (text render below each ```mermaid fence, works in any terminal)
+  -- Requires: go install github.com/AlexanderGrooff/mermaid-ascii@latest
+  -- --------------------------------------------------------------------------
+  {
+    dir = vim.fn.stdpath("config"),
+    name = "mermaid-render",
+    lazy = false,
+    init = function()
+      local ns = vim.api.nvim_create_namespace("mermaid_render")
+      local bin = vim.fn.exepath("mermaid-ascii")
+      if bin == "" then bin = vim.fn.expand("~/go/bin/mermaid-ascii") end
+      local timers = {}
+
+      local function mermaid_blocks(buf)
+        local blocks, cur = {}, nil
+        for i, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
+          if not cur then
+            if line:match("^%s*```%s*mermaid%s*$") then cur = {} end
+          elseif line:match("^%s*```%s*$") then
+            blocks[#blocks + 1] = { close = i, src = table.concat(cur, "\n") }
+            cur = nil
+          else
+            cur[#cur + 1] = line
+          end
+        end
+        return blocks
+      end
+
+      local function render(buf)
+        if not vim.api.nvim_buf_is_valid(buf) or vim.bo[buf].filetype ~= "markdown" then return end
+        vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+        if vim.fn.executable(bin) ~= 1 then return end
+
+        for _, block in ipairs(mermaid_blocks(buf)) do
+          local tmp = vim.fn.tempname()
+          vim.fn.writefile(vim.split(block.src, "\n"), tmp)
+          local res = vim.system({ bin, "-f", tmp }, { text = true }):wait()
+          vim.fn.delete(tmp)
+          if res.code == 0 and res.stdout ~= "" then
+            local virt = {}
+            for _, l in ipairs(vim.split(res.stdout:gsub("\n+$", ""), "\n")) do
+              virt[#virt + 1] = { { l, "Comment" } }
+            end
+            -- close is 1-based; the extmark row is 0-based, so this anchors on the closing fence
+            vim.api.nvim_buf_set_extmark(buf, ns, block.close - 1, 0, { virt_lines = virt })
+          end
+        end
+      end
+
+      local function schedule_render(buf)
+        if timers[buf] then timers[buf]:stop() else timers[buf] = vim.uv.new_timer() end
+        timers[buf]:start(200, 0, vim.schedule_wrap(function() render(buf) end))
+      end
+
+      local group = vim.api.nvim_create_augroup("mermaid_render", { clear = true })
+      vim.api.nvim_create_autocmd({ "BufEnter", "TextChanged", "InsertLeave" }, {
+        group = group,
+        pattern = "*.md",
+        callback = function(ev) schedule_render(ev.buf) end,
+      })
+    end,
   },
 
   -- --------------------------------------------------------------------------
@@ -1125,3 +1195,23 @@ vim.api.nvim_create_autocmd("BufWritePre", {
     vim.cmd("%s/\\s\\+$//e")
   end,
 })
+
+-- Follow the worktree that owns the current branch (set by the zsh _wt_focus
+-- hook), so nvim lands in the Copilot app's worktree when it holds the branch.
+-- Only applies when cwd is in the same repo, so nvim launched elsewhere stays put.
+local function wt_focus()
+  local m = require("wt_focus")
+  local target = m.resolve(vim.env.WT_FOCUS, vim.fn.getcwd(), m.git_common_dir)
+  if target and vim.fn.isdirectory(target) == 1 then
+    vim.cmd.cd(vim.fn.fnameescape(target))
+  end
+end
+
+vim.api.nvim_create_autocmd("VimEnter", {
+  group = augroup("wt_focus"),
+  callback = function()
+    if vim.fn.argc() == 0 then wt_focus() end
+  end,
+})
+
+vim.api.nvim_create_user_command("WtFocus", wt_focus, {})
